@@ -8,6 +8,16 @@ The input chart is re-anchored when mouse input stops or exceeds `SpaceCam::look
 
 It does not manage cursor grabbing or visibility; keep that policy in your app or example code.
 
+## Design Summary
+
+This controller went through two simpler rotation models first.
+
+The fixed reference-up model rebuilt the camera from a preferred up direction, which prevented mouse circles from accumulating roll. The problem is that the reference-up projection becomes undefined when looking near that up direction, so the camera can spin around the pole or feel like it is correcting against the user.
+
+The physics-style/local integration model applied mouse pitch/yaw and roll directly to the quaternion. That is smooth through every pole, but closed mouse paths naturally leave geometric roll because 3D rotations do not commute.
+
+The current model treats mouse movement as a gesture. It records the camera orientation at the start of the gesture, accumulates mouse displacement in that local chart, and maps the total displacement to one quaternion. If the mouse returns to the start of the gesture, the camera returns to the same orientation; if the gesture gets large or stops, the chart is re-anchored without changing the visible transform. Q/E roll is applied separately, so intentional roll is preserved.
+
 ## Controls
 
 - `W` / `S`: move forward / backward
