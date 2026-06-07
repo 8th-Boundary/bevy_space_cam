@@ -1,8 +1,8 @@
 //! Six-degree-of-freedom space camera controls for Bevy.
 //!
-//! `SpaceCam` stores a forward direction, stable base-up hint, explicit roll,
-//! and speed. Mouse motion changes only the forward direction, `Q`/`E` change
-//! only explicit roll, and mouse wheel input changes only speed.
+//! `SpaceCam` stores movement and input tuning. Mouse displacement is mapped
+//! from a short-lived local orientation anchor, while `Q` / `E` control roll
+//! explicitly.
 
 #![forbid(unsafe_code)]
 
@@ -11,8 +11,6 @@ use bevy::{
     input::mouse::{MouseMotion, MouseWheel},
     prelude::*,
 };
-#[cfg(test)]
-use std::f32::consts::FRAC_PI_2;
 use std::f32::consts::{PI, TAU};
 
 /// Adds [`space_cam_system`] to Bevy's [`Update`] schedule.
@@ -25,14 +23,8 @@ impl Plugin for SpaceCamPlugin {
 }
 
 #[derive(Component, Debug, Clone)]
+#[require(SpaceCamOrientation)]
 pub struct SpaceCam {
-    /// Direction the camera looks toward. Zero values are treated as [`Vec3::NEG_Z`].
-    pub forward: Vec3,
-    /// Stable unrolled up hint used to rebuild the camera frame without pole flips.
-    pub base_up: Vec3,
-    /// Explicit twist around [`forward`](Self::forward), in radians.
-    pub roll: f32,
-
     /// Movement speed in world units per second.
     pub speed: f32,
     /// Lower bound for scroll-adjusted [`speed`](Self::speed).
@@ -42,12 +34,12 @@ pub struct SpaceCam {
 
     /// Mouse-look sensitivity in radians per logical pixel.
     pub look_sensitivity: f32,
+    /// Maximum accumulated mouse-look angle before the local input chart is re-anchored.
+    pub look_reanchor_angle: f32,
     /// Roll speed in radians per second.
     pub roll_speed: f32,
     /// Exponential mouse-wheel speed adjustment.
     pub scroll_sensitivity: f32,
-    /// Preferred no-roll up direction. For planet cameras, set this to radial up.
-    pub reference_up: Vec3,
     /// Disables all controls without removing the component.
     pub enabled: bool,
 }
@@ -55,60 +47,40 @@ pub struct SpaceCam {
 impl Default for SpaceCam {
     fn default() -> Self {
         Self {
-            forward: Vec3::NEG_Z,
-            base_up: Vec3::Y,
-            roll: 0.0,
-
             speed: 25.0,
             min_speed: 0.01,
             max_speed: 1_000_000.0,
 
             look_sensitivity: 0.002,
+            look_reanchor_angle: 90.0_f32.to_radians(),
             roll_speed: 1.8,
             scroll_sensitivity: 0.15,
-            reference_up: Vec3::Y,
             enabled: true,
         }
     }
 }
 
-impl SpaceCam {
-    /// Creates a controller from yaw, pitch, and roll angles.
-    ///
-    /// This helper is intended for setup/reset code, not per-frame Euler
-    /// extraction. The runtime controller does not store yaw or pitch.
-    #[must_use]
-    pub fn from_yaw_pitch_roll(yaw: f32, pitch: f32, roll: f32) -> Self {
-        let look = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
+#[derive(Component, Debug, Clone)]
+#[doc(hidden)]
+pub struct SpaceCamOrientation {
+    base_rotation: Quat,
+    look_anchor_rotation: Quat,
+    look_offset: Vec2,
+    roll: f32,
+    looking: bool,
+    initialized: bool,
+}
 
+impl Default for SpaceCamOrientation {
+    fn default() -> Self {
         Self {
-            forward: look * Vec3::NEG_Z,
-            base_up: look * Vec3::Y,
-            roll,
-            ..Default::default()
+            base_rotation: Quat::IDENTITY,
+            look_anchor_rotation: Quat::IDENTITY,
+            look_offset: Vec2::ZERO,
+            roll: 0.0,
+            looking: false,
+            initialized: false,
         }
-    }
-
-    /// Creates a controller from an existing camera rotation and explicit roll.
-    ///
-    /// The rotation supplies the initial forward and base-up directions. `roll`
-    /// remains explicit so mouse look cannot create hidden roll state.
-    #[must_use]
-    pub fn from_rotation(rotation: Quat, roll: f32) -> Self {
-        let rotation = rotation.normalize();
-
-        Self {
-            forward: rotation * Vec3::NEG_Z,
-            base_up: rotation * Vec3::Y,
-            roll,
-            ..Default::default()
-        }
-    }
-
-    /// Rebuilds the camera rotation from the controller state.
-    #[must_use]
-    pub fn rotation(&self) -> Quat {
-        build_space_cam_rotation(self.forward, self.base_up, self.reference_up, self.roll).0
     }
 }
 
@@ -127,7 +99,7 @@ pub fn space_cam_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut mouse_motion: MessageReader<MouseMotion>,
     mut mouse_wheel: MessageReader<MouseWheel>,
-    mut query: Query<(&mut Transform, &mut SpaceCam)>,
+    mut query: Query<(&mut Transform, &mut SpaceCam, &mut SpaceCamOrientation)>,
 ) {
     let dt = time.delta_secs();
 
@@ -141,23 +113,27 @@ pub fn space_cam_system(
         scroll += event.y;
     }
 
-    for (mut transform, mut controller) in &mut query {
+    for (mut transform, mut controller, mut orientation) in &mut query {
         if !controller.enabled {
             continue;
         }
 
-        apply_mouse_look(&mut controller, look_delta);
-
-        let mut roll_delta = 0.0;
+        let mut roll_input = 0.0;
         if keys.pressed(KeyCode::KeyQ) {
-            roll_delta -= 1.0;
+            roll_input += 1.0;
         }
         if keys.pressed(KeyCode::KeyE) {
-            roll_delta += 1.0;
+            roll_input -= 1.0;
         }
 
-        controller.roll += roll_delta * controller.roll_speed * dt;
-        controller.roll = wrap_angle(controller.roll);
+        apply_6dof_rotations(
+            &mut transform,
+            &mut orientation,
+            look_delta,
+            roll_input * controller.roll_speed * dt,
+            controller.look_sensitivity,
+            controller.look_reanchor_angle,
+        );
 
         if scroll != 0.0 {
             controller.speed *= (scroll * controller.scroll_sensitivity).exp();
@@ -165,15 +141,6 @@ pub fn space_cam_system(
                 .speed
                 .clamp(controller.min_speed, controller.max_speed);
         }
-
-        let (rotation, base_up) = build_space_cam_rotation(
-            controller.forward,
-            controller.base_up,
-            controller.reference_up,
-            controller.roll,
-        );
-        controller.base_up = base_up;
-        transform.rotation = rotation;
 
         let forward = transform.rotation * Vec3::NEG_Z;
         let right = transform.rotation * Vec3::X;
@@ -206,98 +173,73 @@ pub fn space_cam_system(
     }
 }
 
-fn apply_mouse_look(controller: &mut SpaceCam, look_delta: Vec2) {
-    let (current_rotation, current_base_up) = build_space_cam_rotation(
-        controller.forward,
-        controller.base_up,
-        controller.reference_up,
-        controller.roll,
-    );
-    controller.base_up = current_base_up;
-    controller.forward = current_rotation * Vec3::NEG_Z;
-
-    if look_delta != Vec2::ZERO {
-        let right = current_rotation * Vec3::X;
-        let up = current_rotation * Vec3::Y;
-        let yaw = Quat::from_axis_angle(up, -look_delta.x * controller.look_sensitivity);
-        let pitch = Quat::from_axis_angle(right, -look_delta.y * controller.look_sensitivity);
-
-        let forward = (yaw * pitch * controller.forward).normalize_or_zero();
-        controller.forward = if forward == Vec3::ZERO {
-            Vec3::NEG_Z
-        } else {
-            forward
-        };
+fn apply_6dof_rotations(
+    transform: &mut Transform,
+    orientation: &mut SpaceCamOrientation,
+    look_delta: Vec2,
+    roll_delta: f32,
+    look_sensitivity: f32,
+    look_reanchor_angle: f32,
+) {
+    if !orientation.initialized {
+        initialize_orientation(orientation, transform.rotation);
     }
 
-    let (_, base_up) = build_space_cam_rotation(
-        controller.forward,
-        controller.base_up,
-        controller.reference_up,
-        controller.roll,
-    );
-    controller.base_up = base_up;
-}
+    let yaw = -look_delta.x * look_sensitivity;
+    let pitch = -look_delta.y * look_sensitivity;
 
-fn build_space_cam_rotation(
-    forward: Vec3,
-    previous_base_up: Vec3,
-    reference_up: Vec3,
-    roll: f32,
-) -> (Quat, Vec3) {
-    let forward = forward.normalize_or_zero();
-    let forward = if forward == Vec3::ZERO {
-        Vec3::NEG_Z
-    } else {
-        forward
-    };
-
-    let fallback_up = reject(previous_base_up, forward);
-    let reference_up = reject(reference_up.normalize_or_zero(), forward);
-
-    let mut base_up = if reference_up.length_squared() > 0.000_001 {
-        let mut up = reference_up.normalize();
-
-        if fallback_up.length_squared() > 0.000_001 {
-            let fallback = fallback_up.normalize();
-
-            if up.dot(fallback) < 0.0 {
-                up = -up;
-            }
+    if yaw != 0.0 || pitch != 0.0 {
+        if !orientation.looking {
+            orientation.look_anchor_rotation = transform.rotation;
+            orientation.look_offset = Vec2::ZERO;
+            orientation.looking = true;
         }
 
-        up
-    } else if fallback_up.length_squared() > 0.000_001 {
-        fallback_up.normalize()
+        orientation.look_offset += Vec2::new(pitch, yaw);
+        let look_rotation = quat_from_scaled_axis(orientation.look_offset.extend(0.0));
+        let looked_rotation = (orientation.look_anchor_rotation * look_rotation).normalize();
+        orientation.base_rotation =
+            (looked_rotation * Quat::from_rotation_z(-orientation.roll)).normalize();
+        transform.rotation = looked_rotation;
+
+        let reanchor_angle = look_reanchor_angle.max(0.0);
+        if reanchor_angle > 0.0 && orientation.look_offset.length() >= reanchor_angle {
+            orientation.look_anchor_rotation = looked_rotation;
+            orientation.look_offset = Vec2::ZERO;
+        }
     } else {
-        fallback_perpendicular(forward)
-    };
+        orientation.looking = false;
+        orientation.look_offset = Vec2::ZERO;
+    }
 
-    let right = forward.cross(base_up).normalize();
-    base_up = right.cross(forward).normalize();
-
-    let roll = Quat::from_axis_angle(forward, roll);
-    let final_right = roll * right;
-    let final_up = roll * base_up;
-    let final_back = -forward;
-
-    let rotation = Quat::from_mat3(&Mat3::from_cols(final_right, final_up, final_back)).normalize();
-
-    (rotation, base_up)
+    if roll_delta != 0.0 {
+        orientation.roll = wrap_angle(orientation.roll + roll_delta);
+        transform.rotation =
+            (orientation.base_rotation * Quat::from_rotation_z(orientation.roll)).normalize();
+        orientation.looking = false;
+        orientation.look_offset = Vec2::ZERO;
+    }
 }
 
-fn reject(v: Vec3, normal: Vec3) -> Vec3 {
-    v - normal * v.dot(normal)
+fn initialize_orientation(orientation: &mut SpaceCamOrientation, rotation: Quat) {
+    let rotation = rotation.normalize();
+
+    orientation.base_rotation = rotation;
+    orientation.look_anchor_rotation = rotation;
+    orientation.look_offset = Vec2::ZERO;
+    orientation.roll = 0.0;
+    orientation.looking = false;
+    orientation.initialized = true;
 }
 
-fn fallback_perpendicular(forward: Vec3) -> Vec3 {
-    let axis = if forward.y.abs() < 0.9 {
-        Vec3::Y
-    } else {
-        Vec3::X
-    };
+fn quat_from_scaled_axis(scaled_axis: Vec3) -> Quat {
+    let angle = scaled_axis.length();
 
-    reject(axis, forward).normalize()
+    if angle <= f32::EPSILON {
+        Quat::IDENTITY
+    } else {
+        Quat::from_axis_angle(scaled_axis / angle, angle)
+    }
 }
 
 fn wrap_angle(angle: f32) -> f32 {
@@ -307,76 +249,187 @@ fn wrap_angle(angle: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::{FRAC_PI_2, TAU};
 
     const EPSILON: f32 = 0.0001;
+    const TEST_REANCHOR_ANGLE: f32 = PI;
 
     #[test]
-    fn mouse_motion_does_not_change_explicit_roll() {
-        let mut controller = SpaceCam::from_yaw_pitch_roll(0.25, -0.4, 0.8);
-        controller.look_sensitivity = 1.0;
+    fn first_yaw_uses_the_current_rolled_local_up_axis() {
+        let mut transform = Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2));
+        let mut orientation = SpaceCamOrientation::default();
+        let start_forward = transform.rotation * Vec3::NEG_Z;
+        let local_up = transform.rotation * Vec3::Y;
+        let yaw = 0.35;
 
-        let initial_roll = controller.roll;
+        apply_6dof_rotations(
+            &mut transform,
+            &mut orientation,
+            Vec2::new(-yaw, 0.0),
+            0.0,
+            1.0,
+            TEST_REANCHOR_ANGLE,
+        );
 
-        for _ in 0..100 {
-            for look_delta in [
-                Vec2::new(0.1, 0.0),
-                Vec2::new(0.0, 0.1),
-                Vec2::new(-0.1, 0.0),
-                Vec2::new(0.0, -0.1),
-            ] {
-                apply_mouse_look(&mut controller, look_delta);
-            }
-        }
+        let expected_forward = Quat::from_axis_angle(local_up, yaw) * start_forward;
+        let actual_forward = transform.rotation * Vec3::NEG_Z;
 
-        assert!((controller.roll - initial_roll).abs() < EPSILON);
-        assert!((controller.forward.length() - 1.0).abs() < EPSILON);
-        assert_basis_orthonormal(controller.rotation());
+        assert!(actual_forward.distance(expected_forward) < EPSILON);
+        assert_basis_orthonormal(transform.rotation);
     }
 
     #[test]
-    fn rolled_horizontal_mouse_can_rotate_full_circle_without_changing_roll() {
-        let mut controller = SpaceCam::from_yaw_pitch_roll(0.0, 0.0, -FRAC_PI_2);
-        controller.look_sensitivity = 1.0;
+    fn explicit_roll_rotates_around_forward_without_changing_forward() {
+        let mut transform =
+            Transform::from_rotation(Quat::from_euler(EulerRot::YXZ, 0.7, -0.6, 0.3));
+        let mut orientation = SpaceCamOrientation::default();
+        let start_forward = transform.rotation * Vec3::NEG_Z;
+        let start_up = transform.rotation * Vec3::Y;
 
-        let start = controller.rotation();
-        let initial_roll = controller.roll;
-        let step = TAU / 720.0;
+        apply_6dof_rotations(
+            &mut transform,
+            &mut orientation,
+            Vec2::ZERO,
+            1.25,
+            1.0,
+            TEST_REANCHOR_ANGLE,
+        );
 
-        for _ in 0..720 {
-            apply_mouse_look(&mut controller, Vec2::new(-step, 0.0));
-        }
+        let end_forward = transform.rotation * Vec3::NEG_Z;
+        let end_up = transform.rotation * Vec3::Y;
 
-        let end = controller.rotation();
-
-        assert!((controller.roll - initial_roll).abs() < EPSILON);
-        assert!(((start * Vec3::NEG_Z).distance(end * Vec3::NEG_Z)) < EPSILON);
-        assert!(((start * Vec3::X).distance(end * Vec3::X)) < EPSILON);
-        assert!(((start * Vec3::Y).distance(end * Vec3::Y)) < EPSILON);
+        assert!(end_forward.distance(start_forward) < EPSILON);
+        assert!(end_up.distance(start_up) > 0.1);
+        assert!((orientation.roll - 1.25).abs() < EPSILON);
+        assert_basis_orthonormal(transform.rotation);
     }
 
     #[test]
-    fn rolled_basis_stays_orthonormal_near_straight_up_or_down() {
-        let mut controller = SpaceCam::from_yaw_pitch_roll(0.0, -1.2, -FRAC_PI_2);
-        controller.look_sensitivity = 1.0;
+    fn closed_mouse_circle_returns_to_the_input_anchor() {
+        let mut transform = Transform::IDENTITY;
+        let mut orientation = SpaceCamOrientation::default();
+        let reanchor_angle = SpaceCam::default().look_reanchor_angle;
 
-        let step = -0.01;
+        for _ in 0..20 {
+            apply_mouse_circle(&mut transform, &mut orientation, 0.4, 180, reanchor_angle);
+            assert_same_basis(Quat::IDENTITY, transform.rotation);
+        }
+
+        assert!(orientation.roll.abs() < EPSILON);
+        assert_basis_orthonormal(transform.rotation);
+    }
+
+    #[test]
+    fn closed_mouse_circle_preserves_explicit_roll() {
+        let mut transform = Transform::IDENTITY;
+        let mut orientation = SpaceCamOrientation::default();
+        let explicit_roll = 0.8;
+
+        apply_6dof_rotations(
+            &mut transform,
+            &mut orientation,
+            Vec2::ZERO,
+            explicit_roll,
+            1.0,
+            TEST_REANCHOR_ANGLE,
+        );
+
+        let rolled_start = transform.rotation;
+
+        for _ in 0..10 {
+            apply_mouse_circle(
+                &mut transform,
+                &mut orientation,
+                0.2,
+                180,
+                TEST_REANCHOR_ANGLE,
+            );
+        }
+
+        assert_same_basis(rolled_start, transform.rotation);
+        assert!((orientation.roll - explicit_roll).abs() < EPSILON);
+        assert_basis_orthonormal(transform.rotation);
+    }
+
+    #[test]
+    fn looking_through_a_pole_stays_smooth_and_does_not_move_when_idle() {
+        let mut transform = Transform::IDENTITY;
+        let mut orientation = SpaceCamOrientation::default();
+        let pitch_step = 1.0_f32.to_radians();
 
         for _ in 0..120 {
-            apply_mouse_look(&mut controller, Vec2::new(step, 0.0));
-            assert_basis_orthonormal(controller.rotation());
+            let previous_up = transform.rotation * Vec3::Y;
+
+            apply_6dof_rotations(
+                &mut transform,
+                &mut orientation,
+                Vec2::new(0.0, -pitch_step),
+                0.0,
+                1.0,
+                30.0_f32.to_radians(),
+            );
+
+            let current_up = transform.rotation * Vec3::Y;
+            assert!(previous_up.angle_between(current_up) < 0.15);
+            assert_basis_orthonormal(transform.rotation);
         }
+
+        let stopped_rotation = transform.rotation;
+
+        for _ in 0..240 {
+            apply_6dof_rotations(
+                &mut transform,
+                &mut orientation,
+                Vec2::ZERO,
+                0.0,
+                1.0,
+                TEST_REANCHOR_ANGLE,
+            );
+        }
+
+        assert_same_basis(stopped_rotation, transform.rotation);
     }
 
     #[test]
-    fn unrolled_basis_stays_orthonormal_near_straight_up_or_down() {
-        let mut controller = SpaceCam::from_yaw_pitch_roll(0.0, -1.2, 0.0);
-        controller.look_sensitivity = 1.0;
+    fn input_chart_reanchoring_does_not_jump() {
+        let mut transform = Transform::IDENTITY;
+        let mut orientation = SpaceCamOrientation::default();
+        let pitch_step = 1.0_f32.to_radians();
+        let reanchor_angle = 10.0_f32.to_radians();
 
-        let step = -0.01;
+        for _ in 0..360 {
+            let previous_rotation = transform.rotation;
 
-        for _ in 0..120 {
-            apply_mouse_look(&mut controller, Vec2::new(step, 0.0));
-            assert_basis_orthonormal(controller.rotation());
+            apply_6dof_rotations(
+                &mut transform,
+                &mut orientation,
+                Vec2::new(0.0, -pitch_step),
+                0.0,
+                1.0,
+                reanchor_angle,
+            );
+
+            assert!(basis_max_distance(previous_rotation, transform.rotation) < 0.03);
+            assert_basis_orthonormal(transform.rotation);
+        }
+    }
+
+    fn apply_mouse_circle(
+        transform: &mut Transform,
+        orientation: &mut SpaceCamOrientation,
+        radius: f32,
+        steps: usize,
+        reanchor_angle: f32,
+    ) {
+        let mut previous = Vec2::new(radius, 0.0);
+
+        for step in 1..=steps {
+            let angle = TAU * step as f32 / steps as f32;
+            let current = Vec2::new(angle.cos(), angle.sin()) * radius;
+            let delta = current - previous;
+
+            apply_6dof_rotations(transform, orientation, delta, 0.0, 1.0, reanchor_angle);
+            previous = current;
         }
     }
 
@@ -391,5 +444,18 @@ mod tests {
         assert!(right.dot(up).abs() < EPSILON);
         assert!(right.dot(forward).abs() < EPSILON);
         assert!(up.dot(forward).abs() < EPSILON);
+    }
+
+    fn assert_same_basis(a: Quat, b: Quat) {
+        assert!(((a * Vec3::X).distance(b * Vec3::X)) < EPSILON);
+        assert!(((a * Vec3::Y).distance(b * Vec3::Y)) < EPSILON);
+        assert!(((a * Vec3::NEG_Z).distance(b * Vec3::NEG_Z)) < EPSILON);
+    }
+
+    fn basis_max_distance(a: Quat, b: Quat) -> f32 {
+        (a * Vec3::X)
+            .distance(b * Vec3::X)
+            .max((a * Vec3::Y).distance(b * Vec3::Y))
+            .max((a * Vec3::NEG_Z).distance(b * Vec3::NEG_Z))
     }
 }

@@ -14,8 +14,7 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let camera_controller = SpaceCam::from_yaw_pitch_roll(0.0, -0.25, 0.0);
-    let camera_rotation = camera_controller.rotation();
+    let camera_rotation = Quat::from_euler(EulerRot::YXZ, 0.0, -0.25, 0.0);
 
     let grid_mesh = meshes.add(Cuboid::default());
     let cube_mesh = meshes.add(Cuboid::from_length(2.0));
@@ -30,7 +29,7 @@ fn setup(
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(0.0, 8.0, 24.0).with_rotation(camera_rotation),
-        camera_controller,
+        SpaceCam::default(),
     ));
 
     commands.spawn((
