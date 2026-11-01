@@ -37,6 +37,10 @@ pub struct SpaceCam {
     ///
     /// Values less than or equal to zero disable angle-based re-anchoring.
     pub look_reanchor_angle: f32,
+    /// Idle time before a mouse-look gesture is ended.
+    ///
+    /// This should be long enough to bridge empty `MouseMotion` frames.
+    pub look_reanchor_delay: f32,
     /// Roll speed in radians per second.
     pub roll_speed: f32,
     /// Exponential mouse-wheel speed adjustment.
@@ -54,6 +58,7 @@ impl Default for SpaceCam {
 
             look_sensitivity: 0.002,
             look_reanchor_angle: 90.0_f32.to_radians(),
+            look_reanchor_delay: 0.15,
             roll_speed: 1.8,
             scroll_sensitivity: 0.15,
             enabled: true,
@@ -66,6 +71,7 @@ impl Default for SpaceCam {
 #[doc(hidden)]
 pub struct SpaceCamLookState {
     gesture: Option<LookGesture>,
+    idle_secs: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +85,23 @@ impl LookGesture {
         Self {
             anchor_rotation,
             offset: Vec2::ZERO,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LookSettings {
+    sensitivity: f32,
+    reanchor_angle: f32,
+    reanchor_delay: f32,
+}
+
+impl From<&SpaceCam> for LookSettings {
+    fn from(controller: &SpaceCam) -> Self {
+        Self {
+            sensitivity: controller.look_sensitivity,
+            reanchor_angle: controller.look_reanchor_angle,
+            reanchor_delay: controller.look_reanchor_delay,
         }
     }
 }
@@ -130,8 +153,8 @@ pub fn space_cam_system(
             &mut look_state,
             look_delta,
             roll_input * controller.roll_speed * dt,
-            controller.look_sensitivity,
-            controller.look_reanchor_angle,
+            LookSettings::from(&*controller),
+            dt,
         );
 
         if scroll != 0.0 {
@@ -177,33 +200,43 @@ fn apply_rotation_input(
     look_state: &mut SpaceCamLookState,
     look_delta: Vec2,
     roll_delta: f32,
-    look_sensitivity: f32,
-    look_reanchor_angle: f32,
+    settings: LookSettings,
+    dt: f32,
 ) {
-    let look_input = Vec2::new(-look_delta.y, -look_delta.x) * look_sensitivity;
+    let look_input = Vec2::new(-look_delta.y, -look_delta.x) * settings.sensitivity;
 
     if look_input != Vec2::ZERO {
         // Keep one anchor for the active gesture so reversed mouse motion cancels exactly.
         let gesture = look_state
             .gesture
             .get_or_insert_with(|| LookGesture::new(transform.rotation));
+        look_state.idle_secs = 0.0;
 
         gesture.offset += look_input;
         let look_rotation = Quat::from_scaled_axis(gesture.offset.extend(0.0));
         transform.rotation = (gesture.anchor_rotation * look_rotation).normalize();
 
-        let reanchor_angle = look_reanchor_angle.max(0.0);
+        let reanchor_angle = settings.reanchor_angle.max(0.0);
         if reanchor_angle > 0.0 && gesture.offset.length() >= reanchor_angle {
             *gesture = LookGesture::new(transform.rotation);
         }
+    } else if look_state.gesture.is_some() {
+        look_state.idle_secs += dt.max(0.0);
+
+        if settings.reanchor_delay <= 0.0 || look_state.idle_secs >= settings.reanchor_delay {
+            look_state.gesture = None;
+            look_state.idle_secs = 0.0;
+        }
     } else {
         look_state.gesture = None;
+        look_state.idle_secs = 0.0;
     }
 
     if roll_delta != 0.0 {
         transform.rotate_local_z(roll_delta);
         transform.rotation = transform.rotation.normalize();
         look_state.gesture = None;
+        look_state.idle_secs = 0.0;
     }
 }
 
@@ -214,6 +247,8 @@ mod tests {
 
     const EPSILON: f32 = 0.0001;
     const TEST_REANCHOR_ANGLE: f32 = PI;
+    const TEST_REANCHOR_DELAY: f32 = 0.15;
+    const TEST_DT: f32 = 1.0 / 240.0;
 
     #[test]
     fn first_yaw_uses_the_current_rolled_local_up_axis() {
@@ -228,8 +263,8 @@ mod tests {
             &mut look_state,
             Vec2::new(-yaw, 0.0),
             0.0,
-            1.0,
-            TEST_REANCHOR_ANGLE,
+            test_settings(TEST_REANCHOR_ANGLE),
+            TEST_DT,
         );
 
         let expected_forward = Quat::from_axis_angle(local_up, yaw) * start_forward;
@@ -252,8 +287,8 @@ mod tests {
             &mut look_state,
             Vec2::ZERO,
             1.25,
-            1.0,
-            TEST_REANCHOR_ANGLE,
+            test_settings(TEST_REANCHOR_ANGLE),
+            TEST_DT,
         );
 
         let end_forward = transform.rotation * Vec3::NEG_Z;
@@ -280,6 +315,57 @@ mod tests {
     }
 
     #[test]
+    fn mouse_event_gaps_do_not_break_a_closed_gesture() {
+        let mut transform = Transform::IDENTITY;
+        let mut look_state = SpaceCamLookState::default();
+        let reanchor_angle = SpaceCam::default().look_reanchor_angle;
+
+        for _ in 0..20 {
+            apply_interrupted_mouse_circle(
+                &mut transform,
+                &mut look_state,
+                0.4,
+                180,
+                reanchor_angle,
+                1,
+            );
+            assert_same_basis(Quat::IDENTITY, transform.rotation);
+        }
+
+        assert_basis_orthonormal(transform.rotation);
+    }
+
+    #[test]
+    fn look_gesture_expires_after_sustained_idle() {
+        let mut transform = Transform::IDENTITY;
+        let mut look_state = SpaceCamLookState::default();
+
+        apply_rotation_input(
+            &mut transform,
+            &mut look_state,
+            Vec2::new(-0.1, 0.0),
+            0.0,
+            test_settings(TEST_REANCHOR_ANGLE),
+            TEST_DT,
+        );
+
+        assert!(look_state.gesture.is_some());
+
+        for _ in 0..=36 {
+            apply_rotation_input(
+                &mut transform,
+                &mut look_state,
+                Vec2::ZERO,
+                0.0,
+                test_settings(TEST_REANCHOR_ANGLE),
+                TEST_DT,
+            );
+        }
+
+        assert!(look_state.gesture.is_none());
+    }
+
+    #[test]
     fn closed_mouse_circle_preserves_explicit_roll() {
         let mut transform = Transform::IDENTITY;
         let mut look_state = SpaceCamLookState::default();
@@ -290,8 +376,8 @@ mod tests {
             &mut look_state,
             Vec2::ZERO,
             explicit_roll,
-            1.0,
-            TEST_REANCHOR_ANGLE,
+            test_settings(TEST_REANCHOR_ANGLE),
+            TEST_DT,
         );
 
         let rolled_start = transform.rotation;
@@ -324,8 +410,8 @@ mod tests {
                 &mut look_state,
                 Vec2::new(0.0, -pitch_step),
                 0.0,
-                1.0,
-                30.0_f32.to_radians(),
+                test_settings(30.0_f32.to_radians()),
+                TEST_DT,
             );
 
             let current_up = transform.rotation * Vec3::Y;
@@ -341,8 +427,8 @@ mod tests {
                 &mut look_state,
                 Vec2::ZERO,
                 0.0,
-                1.0,
-                TEST_REANCHOR_ANGLE,
+                test_settings(TEST_REANCHOR_ANGLE),
+                TEST_DT,
             );
         }
 
@@ -364,8 +450,8 @@ mod tests {
                 &mut look_state,
                 Vec2::new(0.0, -pitch_step),
                 0.0,
-                1.0,
-                reanchor_angle,
+                test_settings(reanchor_angle),
+                TEST_DT,
             );
 
             assert!(basis_max_distance(previous_rotation, transform.rotation) < 0.03);
@@ -387,8 +473,62 @@ mod tests {
             let current = Vec2::new(angle.cos(), angle.sin()) * radius;
             let delta = current - previous;
 
-            apply_rotation_input(transform, look_state, delta, 0.0, 1.0, reanchor_angle);
+            apply_rotation_input(
+                transform,
+                look_state,
+                delta,
+                0.0,
+                test_settings(reanchor_angle),
+                TEST_DT,
+            );
             previous = current;
+        }
+    }
+
+    fn apply_interrupted_mouse_circle(
+        transform: &mut Transform,
+        look_state: &mut SpaceCamLookState,
+        radius: f32,
+        steps: usize,
+        reanchor_angle: f32,
+        idle_frames_between_samples: usize,
+    ) {
+        let mut previous = Vec2::new(radius, 0.0);
+
+        for step in 1..=steps {
+            let angle = TAU * step as f32 / steps as f32;
+            let current = Vec2::new(angle.cos(), angle.sin()) * radius;
+            let delta = current - previous;
+
+            apply_rotation_input(
+                transform,
+                look_state,
+                delta,
+                0.0,
+                test_settings(reanchor_angle),
+                TEST_DT,
+            );
+
+            for _ in 0..idle_frames_between_samples {
+                apply_rotation_input(
+                    transform,
+                    look_state,
+                    Vec2::ZERO,
+                    0.0,
+                    test_settings(reanchor_angle),
+                    TEST_DT,
+                );
+            }
+
+            previous = current;
+        }
+    }
+
+    fn test_settings(reanchor_angle: f32) -> LookSettings {
+        LookSettings {
+            sensitivity: 1.0,
+            reanchor_angle,
+            reanchor_delay: TEST_REANCHOR_DELAY,
         }
     }
 

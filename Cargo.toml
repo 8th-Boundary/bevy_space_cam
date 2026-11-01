@@ -2,6 +2,7 @@
 name = "bevy_space_cam"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.97.1"
 description = "A Bevy six-degree-of-freedom space camera controller"
 readme = "README.md"
 license = "MIT"
@@ -9,7 +10,7 @@ keywords = ["bevy", "camera", "controller", "flight", "space"]
 categories = ["game-development"]
 
 [dependencies]
-bevy = "0.18"
+bevy = { version = "0.20.0", default-features = false, features = ["std", "keyboard", "mouse"] }
 
 [dev-dependencies]
-bevy = "0.18"
+bevy = "0.20.0"
